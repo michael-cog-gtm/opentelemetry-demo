@@ -60,6 +60,11 @@ var (
 
 const emailRequestTimeout = time.Second
 
+const (
+	emptyCartTimeout  = time.Second
+	emptyCartAttempts = 3
+)
+
 type checkout struct {
 	productCatalogSvcAddr string
 	cartSvcAddr           string
@@ -292,7 +297,7 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 	shippingTrackingAttribute := attribute.String("demo.shipping.tracking.id", shippingTrackingID)
 	span.AddEvent("shipped", trace.WithAttributes(shippingTrackingAttribute))
 
-	_ = cs.emptyUserCart(ctx, req.UserId)
+	cs.emptyCartAfterOrder(ctx, span, req.UserId, orderID.String())
 
 	orderResult := &pb.OrderResult{
 		OrderId:            orderID.String(),
@@ -460,7 +465,27 @@ func (cs *checkout) getUserCart(ctx context.Context, userID string) ([]*pb.CartI
 	return cart.GetItems(), nil
 }
 
+func (cs *checkout) emptyCartAfterOrder(ctx context.Context, span trace.Span, userID, orderID string) {
+	var err error
+	for attempt := 1; attempt <= emptyCartAttempts; attempt++ {
+		if err = cs.emptyUserCart(ctx, userID); err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	span.RecordError(err)
+	logger.LogAttrs(ctx, slog.LevelWarn, "order placed but cart could not be emptied",
+		slog.String("user.id", userID),
+		slog.String("demo.order.id", orderID),
+		slog.Any("error", err),
+	)
+}
+
 func (cs *checkout) emptyUserCart(ctx context.Context, userID string) error {
+	ctx, cancel := context.WithTimeout(ctx, emptyCartTimeout)
+	defer cancel()
 	if _, err := cs.cartSvcClient.EmptyCart(ctx, &pb.EmptyCartRequest{UserId: userID}); err != nil {
 		return fmt.Errorf("failed to empty user cart during checkout: %+v", err)
 	}

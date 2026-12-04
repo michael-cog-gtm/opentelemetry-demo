@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: checkout
+note: "Bound and retry the call that empties the cart after an order is placed, and log and record the failure instead of discarding it"
+issues: [4157]
+subtext:
