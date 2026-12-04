@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,9 +11,13 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
@@ -143,4 +148,120 @@ func TestMustCreateKafkaProducerPanicsOnInvalidSecurityConfig(t *testing.T) {
 	}()
 
 	mustCreateKafkaProducer([]string{"localhost:9092"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+type fakeCartClient struct {
+	pb.CartServiceClient
+	mu        sync.Mutex
+	calls     int
+	failures  int
+	deadlines []time.Duration
+}
+
+func (c *fakeCartClient) EmptyCart(ctx context.Context, _ *pb.EmptyCartRequest, _ ...grpc.CallOption) (*pb.Empty, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if deadline, ok := ctx.Deadline(); ok {
+		c.deadlines = append(c.deadlines, time.Until(deadline))
+	}
+	if c.calls <= c.failures {
+		return nil, fmt.Errorf("cart store unavailable")
+	}
+	return &pb.Empty{}, nil
+}
+
+func (c *fakeCartClient) callCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func setupEmptyCartTest(t *testing.T) (*bytes.Buffer, *tracetest.SpanRecorder) {
+	t.Helper()
+	var buf bytes.Buffer
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	oldLogger, oldTracer, oldBackoff := logger, tracer, emptyCartRetryBackoff
+	logger = slog.New(slog.NewJSONHandler(&buf, nil))
+	tracer = provider.Tracer("checkout-test")
+	emptyCartRetryBackoff = time.Millisecond
+	t.Cleanup(func() {
+		logger, tracer, emptyCartRetryBackoff = oldLogger, oldTracer, oldBackoff
+	})
+	return &buf, recorder
+}
+
+func waitForEndedSpan(t *testing.T, recorder *tracetest.SpanRecorder) sdktrace.ReadOnlySpan {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if spans := recorder.Ended(); len(spans) == 1 {
+			return spans[0]
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("emptyUserCart span did not end")
+	return nil
+}
+
+func TestEmptyUserCartAfterOrderRetriesTransientFailure(t *testing.T) {
+	buf, recorder := setupEmptyCartTest(t)
+	cart := &fakeCartClient{failures: 1}
+	cs := &checkout{cartSvcClient: cart}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cs.emptyUserCartAfterOrder(ctx, "user-1", "order-1")
+	cancel()
+
+	span := waitForEndedSpan(t, recorder)
+	if got := cart.callCount(); got != 2 {
+		t.Errorf("EmptyCart calls = %d, want 2", got)
+	}
+	if span.Status().Code == otelcodes.Error {
+		t.Errorf("span status = Error, want unset after a successful retry")
+	}
+	for _, d := range cart.deadlines {
+		if d <= 0 || d > emptyCartAttemptTimeout {
+			t.Errorf("EmptyCart attempt timeout = %v, want at most %v", d, emptyCartAttemptTimeout)
+		}
+	}
+	if len(cart.deadlines) != 2 {
+		t.Errorf("EmptyCart attempts with a deadline = %d, want 2", len(cart.deadlines))
+	}
+	if strings.Contains(buf.String(), `"level":"ERROR"`) {
+		t.Errorf("unexpected error log after a successful retry: %s", buf.String())
+	}
+}
+
+func TestEmptyUserCartAfterOrderReportsPersistentFailure(t *testing.T) {
+	buf, recorder := setupEmptyCartTest(t)
+	cart := &fakeCartClient{failures: emptyCartMaxAttempts}
+	cs := &checkout{cartSvcClient: cart}
+
+	cs.emptyUserCartAfterOrder(context.Background(), "user-1", "order-1")
+
+	span := waitForEndedSpan(t, recorder)
+	if got := cart.callCount(); got != emptyCartMaxAttempts {
+		t.Errorf("EmptyCart calls = %d, want %d", got, emptyCartMaxAttempts)
+	}
+	if span.Status().Code != otelcodes.Error {
+		t.Errorf("span status = %v, want Error", span.Status().Code)
+	}
+	if got := len(span.Events()); got != emptyCartMaxAttempts {
+		t.Errorf("exception events = %d, want %d", got, emptyCartMaxAttempts)
+	}
+	var orderID string
+	for _, attr := range span.Attributes() {
+		if attr.Key == "demo.order.id" {
+			orderID = attr.Value.AsString()
+		}
+	}
+	if orderID != "order-1" {
+		t.Errorf("span demo.order.id = %q, want order-1", orderID)
+	}
+	output := buf.String()
+	if !strings.Contains(output, `"level":"ERROR"`) || !strings.Contains(output, `"demo.order.id":"order-1"`) {
+		t.Errorf("persistent failure not logged with the order id: %s", output)
+	}
 }

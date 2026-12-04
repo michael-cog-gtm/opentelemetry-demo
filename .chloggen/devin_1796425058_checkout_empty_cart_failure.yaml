@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: checkout
+note: "Stop a failing or slow cart service from holding up order confirmation: bound each EmptyCart call, retry it in the background, and log and trace a failure that persists with the order id"
+issues: [3]
+subtext:
