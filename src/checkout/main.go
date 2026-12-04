@@ -59,12 +59,14 @@ var (
 )
 
 const (
-	emailRequestTimeout     = time.Second
-	emptyCartAttemptTimeout = time.Second
-	emptyCartMaxAttempts    = 3
+	emailRequestTimeout  = time.Second
+	emptyCartMaxAttempts = 3
 )
 
-var emptyCartRetryBackoff = 500 * time.Millisecond
+var (
+	emptyCartAttemptTimeout = time.Second
+	emptyCartRetryBackoff   = 500 * time.Millisecond
+)
 
 type checkout struct {
 	productCatalogSvcAddr string

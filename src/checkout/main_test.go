@@ -152,6 +152,7 @@ func TestMustCreateKafkaProducerPanicsOnInvalidSecurityConfig(t *testing.T) {
 
 type fakeCartClient struct {
 	pb.CartServiceClient
+	stall     bool
 	mu        sync.Mutex
 	calls     int
 	failures  int
@@ -160,11 +161,17 @@ type fakeCartClient struct {
 
 func (c *fakeCartClient) EmptyCart(ctx context.Context, _ *pb.EmptyCartRequest, _ ...grpc.CallOption) (*pb.Empty, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.calls++
 	if deadline, ok := ctx.Deadline(); ok {
 		c.deadlines = append(c.deadlines, time.Until(deadline))
 	}
+	c.mu.Unlock()
+	if c.stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.calls <= c.failures {
 		return nil, fmt.Errorf("cart store unavailable")
 	}
@@ -263,5 +270,36 @@ func TestEmptyUserCartAfterOrderReportsPersistentFailure(t *testing.T) {
 	output := buf.String()
 	if !strings.Contains(output, `"level":"ERROR"`) || !strings.Contains(output, `"demo.order.id":"order-1"`) {
 		t.Errorf("persistent failure not logged with the order id: %s", output)
+	}
+}
+
+func TestEmptyUserCartAfterOrderDoesNotWaitOnStalledCart(t *testing.T) {
+	buf, recorder := setupEmptyCartTest(t)
+	oldTimeout := emptyCartAttemptTimeout
+	emptyCartAttemptTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { emptyCartAttemptTimeout = oldTimeout })
+	cart := &fakeCartClient{stall: true}
+	cs := &checkout{cartSvcClient: cart}
+
+	start := time.Now()
+	cs.emptyUserCartAfterOrder(context.Background(), "user-1", "order-1")
+	elapsed := time.Since(start)
+
+	if got := cart.callCount(); got != 1 {
+		t.Errorf("EmptyCart calls before returning = %d, want 1", got)
+	}
+	if elapsed > 10*emptyCartAttemptTimeout {
+		t.Errorf("returned after %v, want about one attempt timeout of %v", elapsed, emptyCartAttemptTimeout)
+	}
+
+	span := waitForEndedSpan(t, recorder)
+	if got := cart.callCount(); got != emptyCartMaxAttempts {
+		t.Errorf("EmptyCart calls = %d, want %d", got, emptyCartMaxAttempts)
+	}
+	if span.Status().Code != otelcodes.Error {
+		t.Errorf("span status = %v, want Error", span.Status().Code)
+	}
+	if !strings.Contains(buf.String(), `"level":"ERROR"`) {
+		t.Errorf("stalled cart not logged as an error: %s", buf.String())
 	}
 }
