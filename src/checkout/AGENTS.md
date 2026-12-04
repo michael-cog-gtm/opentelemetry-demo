@@ -52,12 +52,19 @@ other services keep running.
 ## Reproduce cart failures
 
 Set `defaultVariant` of the `cartFailure` flag in `src/flagd/demo.flagd.json`
-to a percentage (for example `"100%"`). The flag service picks up the file
-change without a restart. Restore the file before committing.
+to one of its variants (`"10%"` to `"100%"`). The flag service picks up the
+file change without a restart. Restore the file before committing.
+
+The flag only makes `EmptyCart` fail; reading the cart still works. A placed
+order does not show that the cart was emptied, so open the cart after the
+order: with the flag at `"100%"` the order is still stored and the items stay
+in the cart.
 
 ## Check a change end to end
 
 1. Place an order in the shop.
 2. Find the `PlaceOrder` trace in Jaeger and confirm it still reaches cart,
    payment, shipping, email and Kafka.
-3. Confirm the load generator at `/loadgen/` reports no failures.
+3. Confirm the load generator at `/loadgen/` reports no failures. Under plain
+   `make start`, ignore the `POST /prompt` rows: they fail because the `agent`
+   host is absent, not because of checkout.
