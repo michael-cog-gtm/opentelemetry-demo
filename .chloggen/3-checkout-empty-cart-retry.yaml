@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: checkout
+note: "Bound the EmptyCart call after an order is placed, retry it in the background, and log and trace a cart that could not be emptied instead of discarding the error"
+issues: [3]
+subtext:
