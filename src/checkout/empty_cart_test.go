@@ -59,7 +59,7 @@ func placeOrderWithCart(t *testing.T, cart pb.CartServiceClient) (*syncBuffer, t
 	prevTimeout, prevBackoff := emptyCartRequestTimeout, emptyCartRetryBackoff
 	logger = slog.New(slog.NewJSONHandler(buf, nil))
 	tracer = otel.Tracer("checkout-test")
-	emptyCartRequestTimeout, emptyCartRetryBackoff = 50*time.Millisecond, 10*time.Millisecond
+	emptyCartRequestTimeout, emptyCartRetryBackoff = 50*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() {
 		logger, tracer = prevLogger, prevTracer
 		emptyCartRequestTimeout, emptyCartRetryBackoff = prevTimeout, prevBackoff
@@ -118,6 +118,9 @@ func TestPlaceOrderIsNotHeldUpBySlowCart(t *testing.T) {
 	cart := &hangingCart{failures: emptyCartMaxAttempts}
 	buf, elapsed := placeOrderWithCart(t, cart)
 
+	if got := cart.calls.Load(); got != 1 {
+		t.Errorf("EmptyCart calls before PlaceOrder() returned = %d, want 1", got)
+	}
 	if elapsed > time.Second {
 		t.Errorf("PlaceOrder() took %v with a hanging cart service, want a bounded wait", elapsed)
 	}
